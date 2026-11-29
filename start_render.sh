@@ -1,49 +1,50 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Zyro AI — Render 8 vCPU / 32 GB RAM Entrypoint
-# Runs Qwen3-8B-Abliterated (Q4_K_M ~5.0 GB) via llama-server + Zyro API Server
+# Zyro AI — Render Scale Entrypoint
+# Runs Qwen3-4B-Abliterated (~20-28 tok/s) + Paradee 35MB Neural TTS + Live Render Shell
 # ==============================================================================
 set -uo pipefail
 
 DATA_DIR="${DATA_DIR:-/data}"
 MODELS_DIR="${DATA_DIR}/models"
 WORKSPACE_DIR="${DATA_DIR}/workspace"
-MODEL_REPO="${MODEL_REPO:-bartowski/mlabonne_Qwen3-8B-abliterated-GGUF}"
-MODEL_FILE="${MODEL_FILE:-mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf}"
-FALLBACK_REPO="${FALLBACK_REPO:-mradermacher/Qwen3-8B-abliterated-GGUF}"
-FALLBACK_FILE="${FALLBACK_FILE:-Qwen3-8B-abliterated.Q4_K_M.gguf}"
-MODEL_ALIAS="${MODEL_ALIAS:-Qwen3-8B-Abliterated}"
+MODEL_REPO="${MODEL_REPO:-bartowski/mlabonne_Qwen3-4B-abliterated-GGUF}"
+MODEL_FILE="${MODEL_FILE:-mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf}"
+FALLBACK_REPO="${FALLBACK_REPO:-mradermacher/Qwen3-4B-abliterated-GGUF}"
+FALLBACK_FILE="${FALLBACK_FILE:-Qwen3-4B-abliterated.Q4_K_M.gguf}"
+MODEL_ALIAS="${MODEL_ALIAS:-Qwen3-4B-Abliterated}"
 CTX_SIZE="${CTX_SIZE:-16384}"
-THREADS="${THREADS:-$(nproc)}"
+THREADS="${THREADS:-8}"
 PORT="${PORT:-10000}"
 LLAMA_PORT="8081"
 STATUS_FILE="/tmp/zyro_status.txt"
 
-# Fallback to /tmp/zyro-data if /data disk is not mounted or not writable
-if ! mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}" 2>/dev/null; then
+if ! mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}" "${DATA_DIR}/hf_cache" 2>/dev/null; then
   echo "[Zyro Render] /data not writable, falling back to /tmp/zyro-data"
   DATA_DIR="/tmp/zyro-data"
   MODELS_DIR="${DATA_DIR}/models"
   WORKSPACE_DIR="${DATA_DIR}/workspace"
-  mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}"
+  mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}" "${DATA_DIR}/hf_cache"
 fi
+export HF_HOME="${DATA_DIR}/hf_cache"
 
 MODEL_PATH="${MODELS_DIR}/${MODEL_FILE}"
 echo "starting_api" > "${STATUS_FILE}"
 
-# 1) Start Zyro HTTP API immediately so Render /health stays 200 OK during model download/boot
+# 1) Start Zyro HTTP API + Paradee Neural TTS + Persistent Render Shell immediately
 python3 /app/server.py \
   --port "${PORT}" \
   --upstream "http://127.0.0.1:${LLAMA_PORT}" \
   --workspace "${WORKSPACE_DIR}" \
+  --shell-cwd "${DATA_DIR}" \
   --model "${MODEL_ALIAS}" &
 SERVER_PID=$!
 
-# 2) Background model downloader + llama-server supervisor (never crashes the main HTTP server!)
+# 2) Background model downloader + llama-server supervisor
 (
   if [[ ! -f "${MODEL_PATH}" ]]; then
     echo "downloading_model" > "${STATUS_FILE}"
-    echo "[Zyro Render] Downloading ${MODEL_REPO}/${MODEL_FILE} (~5.0 GB)..."
+    echo "[Zyro Render] Downloading ${MODEL_REPO}/${MODEL_FILE}..."
     PRIMARY_URL="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
     FALLBACK_URL="https://huggingface.co/${FALLBACK_REPO}/resolve/main/${FALLBACK_FILE}"
     if ! curl -fL -C - --retry 4 --retry-delay 4 -o "${MODEL_PATH}.part" "${PRIMARY_URL}"; then
@@ -90,4 +91,3 @@ SUPERVISOR_PID=$!
 
 trap 'kill ${SUPERVISOR_PID} ${SERVER_PID} 2>/dev/null || true' EXIT
 wait "${SERVER_PID}"
-
