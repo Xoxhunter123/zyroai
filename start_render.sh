@@ -48,7 +48,7 @@ else
 fi
 
 echo "[Zyro Render] Starting llama-server (${THREADS} threads, ctx=${CTX_SIZE}, model=${MODEL_ALIAS})..."
-/opt/llama.cpp/build/bin/llama-server \
+llama-server \
   --model "${MODEL_PATH}" \
   --alias "${MODEL_ALIAS}" \
   --host 127.0.0.1 \
