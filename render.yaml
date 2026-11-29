@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: zyro-ai-assistant
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    disk:
+      name: zyro-data
+      mountPath: /data
+      sizeGB: 20
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: DATA_DIR
+        value: /data
+      - key: MODEL_REPO
+        value: bartowski/mlabonne_Qwen3-8B-abliterated-GGUF
+      - key: MODEL_FILE
+        value: mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf
+      - key: MODEL_ALIAS
+        value: Qwen3-8B-Abliterated
+      - key: CTX_SIZE
+        value: "16384"
+      - key: THREADS
+        value: "8"
+      - key: ZYRO_API_KEY
+        generateValue: true
