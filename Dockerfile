@@ -1,6 +1,7 @@
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
 ENV PORT=10000
 ENV MODEL_REPO="bartowski/mlabonne_Qwen3-8B-abliterated-GGUF"
 ENV MODEL_FILE="mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf"
