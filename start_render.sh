@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Zyro AI — Render Scale Entrypoint
-# Runs Qwen3-4B-Abliterated (~20-28 tok/s) + Paradee 35MB Neural TTS + Live Render Shell
+# Runs Qwen3-8B-Abliterated (Q4_K_M ~5.0 GB) + Paradee 35MB Neural TTS + Live Render Shell
 # ==============================================================================
 set -uo pipefail
 
 DATA_DIR="${DATA_DIR:-/data}"
 MODELS_DIR="${DATA_DIR}/models"
 WORKSPACE_DIR="${DATA_DIR}/workspace"
-MODEL_REPO="${MODEL_REPO:-bartowski/mlabonne_Qwen3-4B-abliterated-GGUF}"
-MODEL_FILE="${MODEL_FILE:-mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf}"
-FALLBACK_REPO="${FALLBACK_REPO:-mradermacher/Qwen3-4B-abliterated-GGUF}"
-FALLBACK_FILE="${FALLBACK_FILE:-Qwen3-4B-abliterated.Q4_K_M.gguf}"
-MODEL_ALIAS="${MODEL_ALIAS:-Qwen3-4B-Abliterated}"
+MODEL_REPO="${MODEL_REPO:-bartowski/mlabonne_Qwen3-8B-abliterated-GGUF}"
+MODEL_FILE="${MODEL_FILE:-mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf}"
+FALLBACK_REPO="${FALLBACK_REPO:-mradermacher/Qwen3-8B-abliterated-GGUF}"
+FALLBACK_FILE="${FALLBACK_FILE:-Qwen3-8B-abliterated.Q4_K_M.gguf}"
+MODEL_ALIAS="${MODEL_ALIAS:-Qwen3-8B-Abliterated}"
 CTX_SIZE="${CTX_SIZE:-16384}"
 THREADS="${THREADS:-8}"
+THREADS_BATCH="${THREADS_BATCH:-12}"
 PORT="${PORT:-10000}"
 LLAMA_PORT="8081"
 STATUS_FILE="/tmp/zyro_status.txt"
@@ -64,7 +65,7 @@ SERVER_PID=$!
   fi
 
   echo "loading_model" > "${STATUS_FILE}"
-  echo "[Zyro Render] Starting llama-server (${THREADS} threads, ctx=${CTX_SIZE}, model=${MODEL_ALIAS})..."
+  echo "[Zyro Render] Starting llama-server (threads=${THREADS}, batch_threads=${THREADS_BATCH}, ctx=${CTX_SIZE}, model=${MODEL_ALIAS})..."
   while true; do
     llama-server \
       --model "${MODEL_PATH}" \
@@ -72,10 +73,11 @@ SERVER_PID=$!
       --host 127.0.0.1 \
       --port "${LLAMA_PORT}" \
       --threads "${THREADS}" \
-      --threads-batch "${THREADS}" \
+      --threads-batch "${THREADS_BATCH}" \
       --ctx-size "${CTX_SIZE}" \
-      --batch-size 512 \
-      --ubatch-size 256 \
+      --batch-size 1024 \
+      --ubatch-size 512 \
+      --no-mmap \
       --flash-attn auto \
       --jinja \
       --reasoning-format deepseek \
