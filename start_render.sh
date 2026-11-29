@@ -14,8 +14,8 @@ FALLBACK_REPO="${FALLBACK_REPO:-mradermacher/Qwen3-8B-abliterated-GGUF}"
 FALLBACK_FILE="${FALLBACK_FILE:-Qwen3-8B-abliterated.Q4_K_M.gguf}"
 MODEL_ALIAS="${MODEL_ALIAS:-Qwen3-8B-Abliterated}"
 CTX_SIZE="${CTX_SIZE:-16384}"
-THREADS="${THREADS:-8}"
-THREADS_BATCH="${THREADS_BATCH:-12}"
+THREADS="${THREADS:-10}"
+THREADS_BATCH="${THREADS_BATCH:-10}"
 PORT="${PORT:-10000}"
 LLAMA_PORT="8081"
 STATUS_FILE="/tmp/zyro_status.txt"
@@ -67,7 +67,7 @@ SERVER_PID=$!
   echo "loading_model" > "${STATUS_FILE}"
   echo "[Zyro Render] Starting llama-server (threads=${THREADS}, batch_threads=${THREADS_BATCH}, ctx=${CTX_SIZE}, model=${MODEL_ALIAS})..."
   while true; do
-    llama-server \
+    nice -n 5 llama-server \
       --model "${MODEL_PATH}" \
       --alias "${MODEL_ALIAS}" \
       --host 127.0.0.1 \
