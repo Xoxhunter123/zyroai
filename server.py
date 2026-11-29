@@ -318,7 +318,23 @@ class LiveLinuxShell:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["DEBIAN_FRONTEND"] = "noninteractive"
-        env["TERM"] = "xterm"
+        env["TERM"] = "dumb"
+        env["NO_COLOR"] = "1"
+        if is_posix:
+            home = os.path.expanduser("~")
+            extra_paths = [
+                f"{home}/.opencode/bin",
+                f"{home}/.local/bin",
+                f"{home}/.bun/bin",
+                f"{home}/.cargo/bin",
+                "/data/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+            ]
+            env["PATH"] = ":".join(extra_paths) + ":" + env.get("PATH", "")
+
+        ansi_re = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
         try:
             if is_posix:
@@ -348,7 +364,7 @@ class LiveLinuxShell:
             self._active_proc = proc
             assert proc.stdout is not None
             for raw_line in iter(proc.stdout.readline, ""):
-                line = raw_line.rstrip("\r\n")
+                line = ansi_re.sub("", raw_line.rstrip("\r\n"))
                 if marker in line:
                     after = line.split(marker, 1)[1].strip()
                     if after and os.path.isdir(after):
@@ -629,7 +645,8 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
                 return
             if "chat_template_kwargs" not in req:
                 req["chat_template_kwargs"] = {"enable_thinking": False}
-            self._proxy_chat_stream(json.dumps(req).encode("utf-8"))
+            req["cache_prompt"] = True
+            self._proxy_chat_stream_with_keepalive(json.dumps(req).encode("utf-8"))
             return
 
         # Local demo stream
@@ -658,28 +675,55 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _proxy_chat_stream(self, raw_body: bytes):
+    def _proxy_chat_stream_with_keepalive(self, raw_body: bytes):
+        """
+        Starts SSE response immediately and sends ': keepalive' heartbeats every 4s
+        while llama-server prefills large system prompts — prevents Cloudflare/Render 100s timeout!
+        """
         target = f"{self.upstream.rstrip('/')}/v1/chat/completions"
+        self._start_sse()
+
+        write_lock = threading.Lock()
+        done_event = threading.Event()
+        first_byte_event = threading.Event()
+
+        def heartbeat_loop():
+            while not done_event.is_set() and not first_byte_event.is_set():
+                try:
+                    with write_lock:
+                        if not done_event.is_set() and not first_byte_event.is_set():
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except Exception:
+                    return
+                done_event.wait(4.0)
+
+        hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+        hb_thread.start()
+
         r = urllib.request.Request(target, data=raw_body, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(r, timeout=240) as resp:
-                self.send_response(resp.status)
-                for k, v in resp.getheaders():
-                    if k.lower() in ("content-type", "cache-control"):
-                        self.send_header(k, v)
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Connection", "close")
-                self.close_connection = True
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
+            with urllib.request.urlopen(r, timeout=360) as resp:
                 while True:
                     chunk = resp.read(256)
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                    first_byte_event.set()
+                    with write_lock:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as e:
-            self._send_json(502, {"error": f"Core engine error: {e}"})
+            try:
+                err_frame = {"choices": [{"delta": {"content": f"\n\n⚠️ Core engine error: {e}"}}]}
+                with write_lock:
+                    self.wfile.write(f"data: {json.dumps(err_frame)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                    self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            done_event.set()
 
 
 def main():
