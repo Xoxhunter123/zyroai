@@ -2,9 +2,8 @@
 # ==============================================================================
 # Zyro AI — Render 8 vCPU / 32 GB RAM Entrypoint
 # Runs Qwen3-8B-Abliterated (Q4_K_M ~5.0 GB) via llama-server + Zyro API Server
-# Tuned for snappy personal Chat & Voice Assistant performance
 # ==============================================================================
-set -euo pipefail
+set -uo pipefail
 
 DATA_DIR="${DATA_DIR:-/data}"
 MODELS_DIR="${DATA_DIR}/models"
@@ -18,12 +17,21 @@ CTX_SIZE="${CTX_SIZE:-16384}"
 THREADS="${THREADS:-$(nproc)}"
 PORT="${PORT:-10000}"
 LLAMA_PORT="8081"
+STATUS_FILE="/tmp/zyro_status.txt"
 
-mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}"
+# Fallback to /tmp/zyro-data if /data disk is not mounted or not writable
+if ! mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}" 2>/dev/null; then
+  echo "[Zyro Render] /data not writable, falling back to /tmp/zyro-data"
+  DATA_DIR="/tmp/zyro-data"
+  MODELS_DIR="${DATA_DIR}/models"
+  WORKSPACE_DIR="${DATA_DIR}/workspace"
+  mkdir -p "${MODELS_DIR}" "${WORKSPACE_DIR}"
+fi
+
 MODEL_PATH="${MODELS_DIR}/${MODEL_FILE}"
+echo "starting_api" > "${STATUS_FILE}"
 
-# Launch Zyro HTTP Server immediately so Render health check (/health) stays green
-# while the 5.0 GB model downloads on first boot (~30-60 seconds once, then cached!)
+# 1) Start Zyro HTTP API immediately so Render /health stays 200 OK during model download/boot
 python3 /app/server.py \
   --port "${PORT}" \
   --upstream "http://127.0.0.1:${LLAMA_PORT}" \
@@ -31,41 +39,55 @@ python3 /app/server.py \
   --model "${MODEL_ALIAS}" &
 SERVER_PID=$!
 
-# Download Qwen3-8B-Abliterated GGUF into persistent /data/models if not cached
-if [[ ! -f "${MODEL_PATH}" ]]; then
-  echo "[Zyro Render] Downloading ${MODEL_REPO}/${MODEL_FILE} (~5.0 GB)..."
-  PRIMARY_URL="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
-  FALLBACK_URL="https://huggingface.co/${FALLBACK_REPO}/resolve/main/${FALLBACK_FILE}"
-  if ! curl -fL -C - --retry 4 --retry-delay 4 -o "${MODEL_PATH}.part" "${PRIMARY_URL}"; then
-    echo "[Zyro Render] Primary mirror failed, trying fallback ${FALLBACK_REPO}..."
-    rm -f "${MODEL_PATH}.part"
-    curl -fL -C - --retry 4 --retry-delay 4 -o "${MODEL_PATH}.part" "${FALLBACK_URL}"
+# 2) Background model downloader + llama-server supervisor (never crashes the main HTTP server!)
+(
+  if [[ ! -f "${MODEL_PATH}" ]]; then
+    echo "downloading_model" > "${STATUS_FILE}"
+    echo "[Zyro Render] Downloading ${MODEL_REPO}/${MODEL_FILE} (~5.0 GB)..."
+    PRIMARY_URL="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
+    FALLBACK_URL="https://huggingface.co/${FALLBACK_REPO}/resolve/main/${FALLBACK_FILE}"
+    if ! curl -fL -C - --retry 4 --retry-delay 4 -o "${MODEL_PATH}.part" "${PRIMARY_URL}"; then
+      echo "[Zyro Render] Primary mirror failed, trying fallback ${FALLBACK_REPO}..."
+      rm -f "${MODEL_PATH}.part"
+      curl -fL -C - --retry 4 --retry-delay 4 -o "${MODEL_PATH}.part" "${FALLBACK_URL}"
+    fi
+    if [[ -f "${MODEL_PATH}.part" ]]; then
+      mv "${MODEL_PATH}.part" "${MODEL_PATH}"
+      echo "[Zyro Render] Model cached at ${MODEL_PATH}"
+    else
+      echo "download_failed" > "${STATUS_FILE}"
+      exit 1
+    fi
+  else
+    echo "[Zyro Render] Using cached model: ${MODEL_PATH}"
   fi
-  mv "${MODEL_PATH}.part" "${MODEL_PATH}"
-  echo "[Zyro Render] Model cached at ${MODEL_PATH}"
-else
-  echo "[Zyro Render] Using cached model: ${MODEL_PATH}"
-fi
 
-echo "[Zyro Render] Starting llama-server (${THREADS} threads, ctx=${CTX_SIZE}, model=${MODEL_ALIAS})..."
-llama-server \
-  --model "${MODEL_PATH}" \
-  --alias "${MODEL_ALIAS}" \
-  --host 127.0.0.1 \
-  --port "${LLAMA_PORT}" \
-  --threads "${THREADS}" \
-  --threads-batch "${THREADS}" \
-  --ctx-size "${CTX_SIZE}" \
-  --batch-size 512 \
-  --ubatch-size 256 \
-  --cache-type-k q8_0 \
-  --cache-type-v q8_0 \
-  --flash-attn \
-  --jinja \
-  --reasoning-format deepseek \
-  --cont-batching \
-  --metrics &
-LLAMA_PID=$!
+  echo "loading_model" > "${STATUS_FILE}"
+  echo "[Zyro Render] Starting llama-server (${THREADS} threads, ctx=${CTX_SIZE}, model=${MODEL_ALIAS})..."
+  while true; do
+    llama-server \
+      --model "${MODEL_PATH}" \
+      --alias "${MODEL_ALIAS}" \
+      --host 127.0.0.1 \
+      --port "${LLAMA_PORT}" \
+      --threads "${THREADS}" \
+      --threads-batch "${THREADS}" \
+      --ctx-size "${CTX_SIZE}" \
+      --batch-size 512 \
+      --ubatch-size 256 \
+      --flash-attn auto \
+      --jinja \
+      --reasoning-format deepseek \
+      --cont-batching \
+      --metrics 2>&1 | tee /tmp/llama.log
 
-trap 'kill ${LLAMA_PID} ${SERVER_PID} 2>/dev/null || true' EXIT
-wait -n "${SERVER_PID}" "${LLAMA_PID}"
+    echo "llama_restarting" > "${STATUS_FILE}"
+    echo "[Zyro Render] llama-server exited; retrying in 5s..."
+    sleep 5
+  done
+) &
+SUPERVISOR_PID=$!
+
+trap 'kill ${SUPERVISOR_PID} ${SERVER_PID} 2>/dev/null || true' EXIT
+wait "${SERVER_PID}"
+
