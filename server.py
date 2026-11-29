@@ -361,14 +361,30 @@ class ZyroAgentHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             ready = self._upstream_ready()
+            boot_stage = "ready" if ready else "starting"
+            try:
+                if not ready and Path("/tmp/zyro_status.txt").exists():
+                    boot_stage = Path("/tmp/zyro_status.txt").read_text(encoding="utf-8").strip() or "starting"
+            except Exception:
+                pass
+            last_llama_line = ""
+            try:
+                if not ready and Path("/tmp/llama.log").exists():
+                    lines = Path("/tmp/llama.log").read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if lines:
+                        last_llama_line = lines[-1][-240:]
+            except Exception:
+                pass
             self._send_json(200, {
                 "status": "ok",
                 "model_ready": ready,
-                "mode": "demo" if self.demo_mode else "render-qwen3-coder",
+                "stage": boot_stage,
+                "mode": "demo" if self.demo_mode else "render-qwen3-8b-abliterated",
                 "model": self.model_name,
                 "agentic": True,
-                "cpus": os.cpu_count() or 12,
-                "workspace_files": len(self.workspace.list_all_files())
+                "cpus": os.cpu_count() or 8,
+                "workspace_files": len(self.workspace.list_all_files()),
+                "detail": last_llama_line
             })
             return
 
