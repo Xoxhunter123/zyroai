@@ -77,7 +77,6 @@ SERVER_PID=$!
       --ctx-size "${CTX_SIZE}" \
       --batch-size 1024 \
       --ubatch-size 512 \
-      --no-mmap \
       --flash-attn auto \
       --jinja \
       --reasoning-format deepseek \
