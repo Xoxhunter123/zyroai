@@ -24,5 +24,13 @@ services:
         value: "16384"
       - key: THREADS
         value: "8"
+      - key: THREADS_BATCH
+        value: "12"
+      - key: PARADEE_VERSION
+        value: "1.3"
+      - key: PARADEE_QUANTIZED
+        value: "false"
+      - key: PARADEE_THREADS
+        value: "4"
       - key: ZYRO_API_KEY
         generateValue: true
