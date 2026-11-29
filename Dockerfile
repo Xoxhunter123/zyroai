@@ -10,35 +10,32 @@ ENV MODEL_ALIAS="Qwen3-8B-Abliterated"
 ENV CTX_SIZE=16384
 ENV THREADS=8
 ENV DATA_DIR="/data"
+ENV LLAMA_RELEASE="b12845"
 
-# Install runtime & build tools (+ Python/Node/Git for optional agentic tools)
+# Lightweight runtime packages only — NO heavy C++ compilation in Render's 8GB build container!
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    cmake \
-    git \
-    curl \
     ca-certificates \
-    libcurl4-openssl-dev \
+    curl \
+    libcurl4 \
+    libgomp1 \
     python3 \
-    python3-pip \
-    nodejs \
-    npm \
+    git \
     jq \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Build llama.cpp (llama-server) with AVX2/FMA optimization for 8-vCPU Render runtime
-WORKDIR /opt
-RUN git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp && \
-    cmake -S /opt/llama.cpp -B /opt/llama.cpp/build \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DGGML_AVX2=ON \
-      -DGGML_FMA=ON \
-      -DGGML_F16C=ON \
-      -DLLAMA_BUILD_SERVER=ON \
-      -DLLAMA_BUILD_TESTS=OFF \
-      -DLLAMA_BUILD_EXAMPLES=OFF && \
-    cmake --build /opt/llama.cpp/build --target llama-server -j "$(nproc)"
+# Download official prebuilt Ubuntu x64 llama.cpp binaries (~40 MB, <150 MB build RAM, ~20s build!)
+RUN mkdir -p /opt/llama && \
+    curl -fL --retry 3 "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE}/llama-${LLAMA_RELEASE}-bin-ubuntu-x64.tar.gz" \
+      -o /tmp/llama.tar.gz && \
+    tar -xzf /tmp/llama.tar.gz -C /opt/llama && \
+    rm -f /tmp/llama.tar.gz && \
+    SERVER_BIN="$(find /opt/llama -type f -name 'llama-server' | head -n 1)" && \
+    BIN_DIR="$(dirname "${SERVER_BIN}")" && \
+    ln -sf "${SERVER_BIN}" /usr/local/bin/llama-server && \
+    echo "${BIN_DIR}" > /etc/ld.so.conf.d/llama.conf && \
+    ldconfig && \
+    llama-server --version
 
 WORKDIR /app
 COPY server.py start_render.sh /app/
