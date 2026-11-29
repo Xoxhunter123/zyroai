@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 """
-Zyro AI — Render Scale Backend
-Includes:
-  1. High-Speed LLM Streaming (/v1/chat/completions & /v1/agent/run) via llama-server
-  2. Paradee Neural TTS Engine (/v1/tts, /v1/tts/voices) — Full 35MB FP32 ONNX, multi-thread CPU!
-     Voices: af_heart, am_puck, bf_isabella, bm_fable (+ hf_alpha, hm_omega in v1.3)
-  3. Real Persistent Render Shell (/v1/shell/exec, /v1/shell/state, /v1/shell/reset)
-     Behaves just like opening Render's native Linux Shell inside the Zyro AI Android app!
-  4. Workspace File Browser (/v1/workspace/*) & Health Monitor (/health)
+Zyro AI — Cloud Core Backend
+Features:
+  1. High-Speed LLM Streaming (/v1/chat/completions) with auto-injected server memory
+  2. Paradee Neural TTS Engine (/v1/tts, /v1/tts/voices) — 35MB FP32 ONNX, 6 studio voices
+  3. Live Streaming Termux-Style Shell (/v1/shell/stream, /v1/shell/kill, /v1/shell/state, /v1/shell/reset)
+     Streams stdout/stderr line-by-line in real time with persistent cd/cwd & Ctrl+C support!
+  4. Persistent Server-Side Memory & Chat History Sync (/data/zyro_memory.db)
+     (/v1/memory/facts, /v1/memory/conversations)
 """
 
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import argparse
-import getpass
 import io
 import json
 import os
 import platform
 import re
-import socket
+import signal
+import sqlite3
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import wave
 from pathlib import Path
 
@@ -41,8 +42,125 @@ VOICE_CATALOG = [
 ]
 
 
+class ServerMemoryStore:
+    """Persistent SQLite memory & chat history stored inside /data/zyro_memory.db."""
+
+    def __init__(self, db_path: Path):
+        self._lock = threading.Lock()
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_facts (
+                    id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS synced_conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    messages_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def list_facts(self) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT id, content, created_at FROM memory_facts ORDER BY created_at DESC").fetchall()
+            return [{"id": r["id"], "content": r["content"], "created_at": r["created_at"]} for r in rows]
+
+    def add_fact(self, content: str) -> dict:
+        item = {"id": str(uuid.uuid4()), "content": content.strip(), "created_at": int(time.time() * 1000)}
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO memory_facts (id, content, created_at) VALUES (?, ?, ?)",
+                (item["id"], item["content"], item["created_at"]),
+            )
+            conn.commit()
+        return item
+
+    def delete_fact(self, fact_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM memory_facts WHERE id = ?", (fact_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def list_conversations(self) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title, created_at, updated_at, is_pinned, messages_json FROM synced_conversations ORDER BY is_pinned DESC, updated_at DESC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                try:
+                    msgs = json.loads(r["messages_json"])
+                except Exception:
+                    msgs = []
+                out.append({
+                    "id": r["id"],
+                    "title": r["title"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                    "is_pinned": bool(r["is_pinned"]),
+                    "messages": msgs,
+                })
+            return out
+
+    def upsert_conversation(self, payload: dict):
+        cid = str(payload.get("id") or uuid.uuid4())
+        title = str(payload.get("title") or "Chat")
+        now = int(time.time() * 1000)
+        created_at = int(payload.get("created_at") or now)
+        updated_at = int(payload.get("updated_at") or now)
+        is_pinned = 1 if payload.get("is_pinned") else 0
+        messages_json = json.dumps(payload.get("messages") or [])
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO synced_conversations (id, title, created_at, updated_at, is_pinned, messages_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    updated_at = excluded.updated_at,
+                    is_pinned = excluded.is_pinned,
+                    messages_json = excluded.messages_json
+                """,
+                (cid, title, created_at, updated_at, is_pinned, messages_json),
+            )
+            conn.commit()
+
+    def delete_conversation(self, cid: str):
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM synced_conversations WHERE id = ?", (cid,))
+            conn.commit()
+
+    def memory_prompt_block(self) -> str:
+        facts = self.list_facts()
+        if not facts:
+            return ""
+        lines = "\n".join(f"- {f['content']}" for f in facts[:30])
+        return f"\n\n[Saved Personal Memory About Owner]\n{lines}"
+
+
 class ParadeeTtsEngine:
-    """Thread-safe Paradee Neural TTS wrapper (full 35MB FP32 ONNX, multi-thread CPU)."""
+    """Thread-safe Paradee Neural TTS wrapper (35MB FP32 ONNX, multi-thread CPU)."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -78,19 +196,15 @@ class ParadeeTtsEngine:
             self._error = None
             try:
                 from paradee import Paradee, SAMPLE_RATE
-                print(f"[Zyro TTS] Loading Paradee v{self.version} (quantized={self.quantized}, threads={self.threads})...")
                 try:
                     self._model = Paradee(version=self.version, quantized=self.quantized, threads=self.threads)
                 except TypeError:
-                    # Fallback if installed Paradee version has simpler constructor
                     self._model = Paradee(version=self.version)
                 self._sample_rate = int(SAMPLE_RATE)
                 self._ready = True
-                print(f"[Zyro TTS] Paradee ready! Voices: {getattr(self._model, 'voices', [])}")
                 return True
             except Exception as e:
                 self._error = str(e)
-                print(f"[Zyro TTS] Unavailable: {e}")
                 return False
             finally:
                 self._loading = False
@@ -100,7 +214,7 @@ class ParadeeTtsEngine:
         if not clean:
             raise ValueError("Text is empty")
         if not self._ensure_loaded():
-            raise RuntimeError(self._error or "Paradee TTS not installed on server")
+            raise RuntimeError(self._error or "Paradee TTS unavailable")
 
         import numpy as np
         with self._lock:
@@ -126,179 +240,169 @@ class ParadeeTtsEngine:
     def _clean_text(text: str) -> str:
         t = re.sub(r"<think>[\s\S]*?</think>", " ", text)
         t = re.sub(r"</?think>", " ", t)
-        t = re.sub(r"```[\s\S]*?```", " I've put the code snippet on your screen. ", t)
+        t = re.sub(r"```[\s\S]*?```", " I put the code on screen. ", t)
         t = t.replace("**", "").replace("__", "").replace("`", "").replace("###", "").replace("##", "").replace("#", "")
         t = re.sub(r"\s+", " ", t).strip()
         return t[:1800]
 
 
-class PersistentRenderShell:
+class LiveLinuxShell:
     """
-    Real persistent shell connected directly to the Render Linux container.
-    Maintains working directory (cd) across commands just like Render's native Shell tab!
+    Real persistent streaming shell (Termux-style line-by-line output + Ctrl+C kill + persistent cwd).
+    Neutral prompt identity (zyro@core).
     """
 
     def __init__(self, initial_cwd: str):
         self._lock = threading.Lock()
         self.initial_cwd = str(Path(initial_cwd).resolve()) if Path(initial_cwd).exists() else os.getcwd()
         self.cwd = self.initial_cwd
-        self.hostname = socket.gethostname()
-        try:
-            self.user = getpass.getuser()
-        except Exception:
-            self.user = "render"
+        self.user = "zyro"
+        self.hostname = "core"
+        self._active_proc: subprocess.Popen | None = None
 
     def state(self) -> dict:
-        return {
-            "cwd": self.cwd,
-            "user": self.user,
-            "hostname": self.hostname,
-            "os": platform.system(),
-        }
+        return {"cwd": self.cwd, "user": self.user, "hostname": self.hostname}
 
     def reset(self) -> dict:
+        self.kill_running()
         with self._lock:
             self.cwd = self.initial_cwd
         return self.state()
 
-    def execute(self, command: str, timeout: int = 45) -> dict:
+    def kill_running(self) -> bool:
+        proc = self._active_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            if platform.system() != "Windows":
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            else:
+                proc.terminate()
+            return True
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return True
+
+    def stream_execute(self, command: str, emit_fn):
         cmd = command.strip()
         if not cmd:
-            return {"ok": True, "cwd": self.cwd, "output": "", "exit_code": 0, "duration_ms": 0}
+            emit_fn({"type": "done", "cwd": self.cwd, "exit_code": 0, "duration_ms": 0})
+            return
 
         start = time.time()
-        with self._lock:
-            # Handle pure `cd` cleanly on both Linux & Windows
-            if cmd == "cd" or cmd.startswith("cd "):
-                target_arg = cmd[2:].strip() or self.initial_cwd
-                target_arg = os.path.expandvars(os.path.expanduser(target_arg))
-                candidate = Path(target_arg) if Path(target_arg).is_absolute() else (Path(self.cwd) / target_arg)
-                try:
-                    resolved = candidate.resolve()
-                    if resolved.exists() and resolved.is_dir():
-                        self.cwd = str(resolved)
-                        return {
-                            "ok": True,
-                            "cwd": self.cwd,
-                            "output": self.cwd,
-                            "exit_code": 0,
-                            "duration_ms": int((time.time() - start) * 1000),
-                        }
-                    return {
-                        "ok": False,
-                        "cwd": self.cwd,
-                        "output": f"cd: no such directory: {target_arg}",
-                        "exit_code": 1,
-                        "duration_ms": int((time.time() - start) * 1000),
-                    }
-                except Exception as e:
-                    return {
-                        "ok": False,
-                        "cwd": self.cwd,
-                        "output": f"cd error: {e}",
-                        "exit_code": 1,
-                        "duration_ms": int((time.time() - start) * 1000),
-                    }
 
+        # Fast path for pure `cd`
+        if cmd == "cd" or cmd.startswith("cd "):
+            target_arg = cmd[2:].strip() or self.initial_cwd
+            target_arg = os.path.expandvars(os.path.expanduser(target_arg))
+            candidate = Path(target_arg) if Path(target_arg).is_absolute() else (Path(self.cwd) / target_arg)
             try:
-                is_posix = platform.system() != "Windows"
-                if is_posix:
-                    # Run via bash and capture final pwd so chained commands like `cd /app && ls` persist cwd!
-                    marker = "__ZYRO_PWD_MARKER__"
-                    wrapped = f"{cmd}\n__ec=$?\necho '{marker}'\npwd\nexit $__ec"
-                    proc = subprocess.run(
-                        ["bash", "-lc", wrapped],
-                        cwd=self.cwd,
-                        capture_output=True,
-                        text=True,
-                        timeout=min(120, max(5, timeout)),
-                    )
-                    stdout = proc.stdout or ""
-                    if marker in stdout:
-                        out_part, pwd_part = stdout.rsplit(marker, 1)
-                        new_cwd = pwd_part.strip().splitlines()[-1].strip() if pwd_part.strip() else self.cwd
-                        if new_cwd and os.path.isdir(new_cwd):
-                            self.cwd = new_cwd
-                        stdout = out_part
-                else:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=self.cwd,
-                        shell=True,
-                        capture_output=True,
-                        text=True,
-                        timeout=min(120, max(5, timeout)),
-                    )
-                    stdout = proc.stdout or ""
-
-                combined = stdout.rstrip()
-                if proc.stderr and proc.stderr.strip():
-                    combined = (combined + "\n" if combined else "") + proc.stderr.rstrip()
-                if not combined:
-                    combined = "(completed with no output)"
-                if len(combined) > 16000:
-                    combined = combined[:16000] + "\n... [output truncated]"
-
-                return {
-                    "ok": proc.returncode == 0,
-                    "cwd": self.cwd,
-                    "user": self.user,
-                    "hostname": self.hostname,
-                    "output": combined,
-                    "exit_code": proc.returncode,
-                    "duration_ms": int((time.time() - start) * 1000),
-                }
-            except subprocess.TimeoutExpired:
-                return {
-                    "ok": False,
-                    "cwd": self.cwd,
-                    "output": f"Command timed out after {timeout}s",
-                    "exit_code": 124,
-                    "duration_ms": int((time.time() - start) * 1000),
-                }
+                resolved = candidate.resolve()
+                if resolved.exists() and resolved.is_dir():
+                    self.cwd = str(resolved)
+                    emit_fn({"type": "done", "cwd": self.cwd, "exit_code": 0, "duration_ms": int((time.time() - start) * 1000)})
+                    return
+                emit_fn({"type": "line", "text": f"bash: cd: {target_arg}: No such file or directory"})
+                emit_fn({"type": "done", "cwd": self.cwd, "exit_code": 1, "duration_ms": int((time.time() - start) * 1000)})
+                return
             except Exception as e:
-                return {
-                    "ok": False,
-                    "cwd": self.cwd,
-                    "output": str(e),
-                    "exit_code": 1,
-                    "duration_ms": int((time.time() - start) * 1000),
-                }
+                emit_fn({"type": "line", "text": f"cd error: {e}"})
+                emit_fn({"type": "done", "cwd": self.cwd, "exit_code": 1, "duration_ms": int((time.time() - start) * 1000)})
+                return
 
+        is_posix = platform.system() != "Windows"
+        marker = "__ZYRO_PWD_MARKER__"
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        env["TERM"] = "xterm"
 
-class WorkspaceExecutor:
-    def __init__(self, root: Path):
-        self.root = root.resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            if is_posix:
+                wrapped = f"{cmd}\n__ec=$?\nprintf '\\n{marker}%s\\n' \"$PWD\"\nexit $__ec"
+                proc = subprocess.Popen(
+                    ["bash", "-lc", wrapped],
+                    cwd=self.cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                    start_new_session=True,
+                )
+            else:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=self.cwd,
+                    shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                )
 
-    def _resolve(self, rel_path: str) -> Path:
-        clean = (rel_path or ".").strip().lstrip("/\\")
-        target = (self.root / clean).resolve()
-        if target != self.root and self.root not in target.parents:
-            raise ValueError(f"Path escapes workspace: {rel_path}")
-        return target
-
-    def list_all_files(self) -> list[dict]:
-        items = []
-        for p in sorted(self.root.rglob("*")):
-            if p.is_file():
-                rel = p.relative_to(self.root).as_posix()
-                if rel.startswith(".git/"):
+            self._active_proc = proc
+            assert proc.stdout is not None
+            for raw_line in iter(proc.stdout.readline, ""):
+                line = raw_line.rstrip("\r\n")
+                if marker in line:
+                    after = line.split(marker, 1)[1].strip()
+                    if after and os.path.isdir(after):
+                        self.cwd = after
                     continue
-                stat = p.stat()
-                items.append({"path": rel, "size": stat.st_size, "modified": int(stat.st_mtime * 1000)})
-        return items
+                emit_fn({"type": "line", "text": line})
+
+            proc.wait()
+            rc = proc.returncode if proc.returncode is not None else 0
+            emit_fn({
+                "type": "done",
+                "cwd": self.cwd,
+                "exit_code": rc,
+                "duration_ms": int((time.time() - start) * 1000),
+            })
+        except Exception as e:
+            emit_fn({"type": "line", "text": f"Shell error: {e}"})
+            emit_fn({"type": "done", "cwd": self.cwd, "exit_code": 1, "duration_ms": int((time.time() - start) * 1000)})
+        finally:
+            self._active_proc = None
+
+    def execute_sync(self, command: str) -> dict:
+        lines = []
+        meta = {"cwd": self.cwd, "exit_code": 0, "duration_ms": 0}
+
+        def collector(ev: dict):
+            if ev["type"] == "line":
+                lines.append(ev["text"])
+            elif ev["type"] == "done":
+                meta["cwd"] = ev["cwd"]
+                meta["exit_code"] = ev["exit_code"]
+                meta["duration_ms"] = ev["duration_ms"]
+
+        self.stream_execute(command, collector)
+        return {
+            "ok": meta["exit_code"] == 0,
+            "cwd": meta["cwd"],
+            "user": self.user,
+            "hostname": self.hostname,
+            "output": "\n".join(lines) if lines else "(no output)",
+            "exit_code": meta["exit_code"],
+            "duration_ms": meta["duration_ms"],
+        }
 
 
 class ZyroServerHandler(BaseHTTPRequestHandler):
     upstream: str | None = None
     api_key: str = ""
     model_name: str = DEFAULT_MODEL
-    workspace: WorkspaceExecutor = WorkspaceExecutor(Path("./workspace"))
-    shell: PersistentRenderShell = PersistentRenderShell(".")
+    shell: LiveLinuxShell = LiveLinuxShell(".")
     tts_engine: ParadeeTtsEngine = ParadeeTtsEngine()
+    memory: ServerMemoryStore = ServerMemoryStore(Path("./zyro_memory.db"))
     demo_mode: bool = False
-    demo_tps: float = 24.0
+    demo_tps: float = 22.0
 
     def log_message(self, format: str, *args):
         print(f"[Zyro] {self.address_string()} - {format % args}")
@@ -324,6 +428,7 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self.close_connection = True
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -366,12 +471,12 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
                     boot_stage = Path("/tmp/zyro_status.txt").read_text(encoding="utf-8").strip() or "starting"
             except Exception:
                 pass
-            last_llama_line = ""
+            last_log = ""
             try:
                 if not ready and Path("/tmp/llama.log").exists():
                     lines = Path("/tmp/llama.log").read_text(encoding="utf-8", errors="ignore").splitlines()
                     if lines:
-                        last_llama_line = lines[-1][-240:]
+                        last_log = lines[-1][-240:]
             except Exception:
                 pass
             tts_info = self.tts_engine.status()
@@ -379,14 +484,14 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "model_ready": ready,
                 "stage": boot_stage,
-                "mode": "demo" if self.demo_mode else "render-scale",
+                "mode": "demo" if self.demo_mode else "cloud-core",
                 "model": self.model_name,
                 "cpus": os.cpu_count() or 8,
                 "tts_ready": tts_info["ready"],
                 "tts_engine": tts_info["engine"],
                 "shell_cwd": self.shell.cwd,
-                "workspace_files": len(self.workspace.list_all_files()),
-                "detail": last_llama_line,
+                "memory_facts": len(self.memory.list_facts()),
+                "detail": last_log,
             })
             return
 
@@ -395,10 +500,7 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/models":
-            self._send_json(200, {
-                "object": "list",
-                "data": [{"id": self.model_name, "object": "model", "owned_by": "zyro-render"}],
-            })
+            self._send_json(200, {"object": "list", "data": [{"id": self.model_name, "object": "model"}]})
             return
 
         if path == "/v1/tts/voices":
@@ -409,20 +511,12 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.shell.state())
             return
 
-        if path == "/v1/workspace/files":
-            self._send_json(200, {"files": self.workspace.list_all_files()})
+        if path == "/v1/memory/facts":
+            self._send_json(200, {"facts": self.memory.list_facts()})
             return
 
-        if path == "/v1/workspace/file":
-            rel = parse_qs(parsed.query).get("path", [""])[0]
-            try:
-                target = self.workspace._resolve(rel)
-                if not target.exists() or not target.is_file():
-                    self._send_json(404, {"error": "File not found"})
-                    return
-                self._send_json(200, {"path": rel, "content": target.read_text(encoding="utf-8", errors="replace"), "size": target.stat().st_size})
-            except Exception as e:
-                self._send_json(400, {"error": str(e)})
+        if path == "/v1/memory/conversations":
+            self._send_json(200, {"conversations": self.memory.list_conversations()})
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -432,17 +526,16 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": "Invalid API key"})
             return
         parsed = urlparse(self.path)
-        if parsed.path == "/v1/workspace/file":
-            rel = parse_qs(parsed.query).get("path", [""])[0]
-            try:
-                target = self.workspace._resolve(rel)
-                if target.exists() and target.is_file():
-                    target.unlink()
-                    self._send_json(200, {"ok": True})
-                    return
-                self._send_json(404, {"ok": False, "error": "Not found"})
-            except Exception as e:
-                self._send_json(400, {"ok": False, "error": str(e)})
+        qs = parse_qs(parsed.query)
+        if parsed.path == "/v1/memory/facts":
+            fid = qs.get("id", [""])[0]
+            ok = self.memory.delete_fact(fid)
+            self._send_json(200, {"ok": ok})
+            return
+        if parsed.path == "/v1/memory/conversations":
+            cid = qs.get("id", [""])[0]
+            self.memory.delete_conversation(cid)
+            self._send_json(200, {"ok": True})
             return
         self._send_json(404, {"error": "Not found"})
 
@@ -461,7 +554,7 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
 
         path = urlparse(self.path).path
 
-        # 1) Paradee Neural TTS synthesis -> 24kHz PCM WAV
+        # 1) Paradee Neural TTS
         if path == "/v1/tts":
             text = str(req.get("text", "")).strip()
             voice = str(req.get("voice", "af_heart")).strip() or "af_heart"
@@ -473,19 +566,46 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
                 self._send_json(503, {"error": f"Paradee TTS error: {e}"})
             return
 
-        # 2) Persistent Render Shell
-        if path in ("/v1/shell/exec", "/v1/workspace/exec"):
+        # 2) Live Streaming Termux Shell (instant line-by-line SSE!)
+        if path == "/v1/shell/stream":
             cmd = str(req.get("command", "")).strip()
-            timeout = int(req.get("timeout", 45))
-            res = self.shell.execute(cmd, timeout=timeout)
-            self._send_json(200, res)
+            self._start_sse()
+            try:
+                self.shell.stream_execute(cmd, self._sse_event)
+            except (BrokenPipeError, ConnectionResetError):
+                self.shell.kill_running()
+            return
+
+        if path == "/v1/shell/kill":
+            killed = self.shell.kill_running()
+            self._send_json(200, {"ok": killed})
+            return
+
+        if path == "/v1/shell/exec":
+            cmd = str(req.get("command", "")).strip()
+            self._send_json(200, self.shell.execute_sync(cmd))
             return
 
         if path == "/v1/shell/reset":
             self._send_json(200, self.shell.reset())
             return
 
-        # 3) Chat & Voice LLM Streaming
+        # 3) Server-Side Persistent Memory & Chat Sync
+        if path == "/v1/memory/facts":
+            content = str(req.get("content", "")).strip()
+            if not content:
+                self._send_json(400, {"error": "Memory content is empty"})
+                return
+            item = self.memory.add_fact(content)
+            self._send_json(200, {"fact": item})
+            return
+
+        if path == "/v1/memory/conversations":
+            self.memory.upsert_conversation(req)
+            self._send_json(200, {"ok": True})
+            return
+
+        # 4) Chat & Voice Streaming (auto-injects saved server memory!)
         if path == "/v1/chat/completions":
             self._handle_chat_completions(req)
             return
@@ -493,40 +613,38 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Endpoint not found"})
 
     def _handle_chat_completions(self, req: dict):
+        # Inject persistent server memory facts into system message automatically
+        mem_block = self.memory.memory_prompt_block()
+        if mem_block:
+            msgs = list(req.get("messages") or [])
+            if msgs and msgs[0].get("role") == "system":
+                msgs[0] = {"role": "system", "content": str(msgs[0].get("content", "")) + mem_block}
+            else:
+                msgs.insert(0, {"role": "system", "content": mem_block.strip()})
+            req["messages"] = msgs
+
         if not self.demo_mode and self.upstream:
             if not self._upstream_ready():
-                self._send_json(503, {"error": f"{self.model_name} is still loading on Render. Check /health and retry shortly."})
+                self._send_json(503, {"error": f"{self.model_name} is still loading. Try again in a few seconds."})
                 return
             if "chat_template_kwargs" not in req:
                 req["chat_template_kwargs"] = {"enable_thinking": False}
             self._proxy_chat_stream(json.dumps(req).encode("utf-8"))
             return
 
-        messages = req.get("messages", [])
-        last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
-        reply = (
-            f"Hey! I'm **Zyro AI** running on **`{self.model_name}`** (~24 tok/s) with **Paradee 35MB Neural Voices** and a live **Render Shell**.\n\n"
-            f"You said: _{last_user}_\n\n"
-            "Try switching voices in the **Voice** tab or running real Linux commands in the **Terminal** tab!"
-        )
+        # Local demo stream
+        last_user = next((m.get("content", "") for m in reversed(req.get("messages") or []) if m.get("role") == "user"), "")
+        reply = f"Got it! You asked: {last_user}. Live streaming voice, Termux shell, and persistent server memory are all active."
         self._start_sse()
         delay = 1.0 / max(1.0, self.demo_tps)
         cid = f"chatcmpl-{int(time.time())}"
-        chunks, buf = [], ""
-        for ch in reply:
-            buf += ch
-            if ch in (" ", "\n") or len(buf) >= 5:
-                chunks.append(buf)
-                buf = ""
-        if buf:
-            chunks.append(buf)
         try:
-            for tok in chunks:
+            for word in reply.split(" "):
                 self._sse_event({
                     "id": cid,
                     "object": "chat.completion.chunk",
                     "model": self.model_name,
-                    "choices": [{"index": 0, "delta": {"content": tok}, "finish_reason": None}],
+                    "choices": [{"index": 0, "delta": {"content": word + " "}, "finish_reason": None}],
                 })
                 time.sleep(delay)
             self._sse_event({
@@ -549,6 +667,7 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
                 for k, v in resp.getheaders():
                     if k.lower() in ("content-type", "cache-control"):
                         self.send_header(k, v)
+                self.send_header("X-Accel-Buffering", "no")
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.send_header("Access-Control-Allow-Origin", "*")
@@ -560,36 +679,33 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     self.wfile.flush()
         except Exception as e:
-            self._send_json(502, {"error": f"LLM server error: {e}"})
+            self._send_json(502, {"error": f"Core engine error: {e}"})
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Zyro AI Render Scale Backend")
+    parser = argparse.ArgumentParser(description="Zyro Cloud Core Server")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "10000")))
     parser.add_argument("--upstream", type=str, default=os.environ.get("LLAMA_UPSTREAM", ""))
     parser.add_argument("--workspace", type=str, default=os.environ.get("WORKSPACE_DIR", "./workspace"))
     parser.add_argument("--shell-cwd", type=str, default=os.environ.get("DATA_DIR", "."))
+    parser.add_argument("--memory-db", type=str, default=os.environ.get("MEMORY_DB", ""))
     parser.add_argument("--model", type=str, default=os.environ.get("MODEL_ALIAS", DEFAULT_MODEL))
     parser.add_argument("--api-key", type=str, default=os.environ.get("ZYRO_API_KEY", ""))
     parser.add_argument("--demo", action="store_true")
     args = parser.parse_args()
 
+    mem_path = Path(args.memory_db) if args.memory_db else (Path(args.shell_cwd) / "zyro_memory.db")
     ZyroServerHandler.upstream = args.upstream or None
     ZyroServerHandler.api_key = args.api_key
     ZyroServerHandler.model_name = args.model
-    ZyroServerHandler.workspace = WorkspaceExecutor(Path(args.workspace))
-    ZyroServerHandler.shell = PersistentRenderShell(args.shell_cwd)
+    ZyroServerHandler.shell = LiveLinuxShell(args.shell_cwd)
+    ZyroServerHandler.memory = ServerMemoryStore(mem_path)
     ZyroServerHandler.demo_mode = args.demo or (not args.upstream)
     ZyroServerHandler.tts_engine = ParadeeTtsEngine()
     ZyroServerHandler.tts_engine.start_background_warmup()
 
     server = ThreadingHTTPServer(("0.0.0.0", args.port), ZyroServerHandler)
-    print("=" * 64)
-    print(f"  ZYRO AI — Render Scale Server | Model: {args.model}")
-    print(f"  Shell CWD : {ZyroServerHandler.shell.cwd}")
-    print(f"  TTS       : {ZyroServerHandler.tts_engine.status()['engine']}")
-    print(f"  Port      : {args.port}")
-    print("=" * 64)
+    print(f"[Zyro Core] Live on :{args.port} | Model={args.model} | Shell={ZyroServerHandler.shell.cwd} | Memory={mem_path}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
