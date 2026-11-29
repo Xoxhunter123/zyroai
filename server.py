@@ -171,7 +171,7 @@ class ParadeeTtsEngine:
         self._ready = False
         self.version = os.environ.get("PARADEE_VERSION", "1.3")
         self.quantized = os.environ.get("PARADEE_QUANTIZED", "false").lower() == "true"
-        self.threads = int(os.environ.get("PARADEE_THREADS", "4"))
+        self.threads = int(os.environ.get("PARADEE_THREADS", "2"))
 
     def start_background_warmup(self):
         threading.Thread(target=self._ensure_loaded, daemon=True).start()
@@ -419,6 +419,8 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
     memory: ServerMemoryStore = ServerMemoryStore(Path("./zyro_memory.db"))
     demo_mode: bool = False
     demo_tps: float = 22.0
+    _ready_cache_val: bool = False
+    _ready_cache_ts: float = 0.0
 
     def log_message(self, format: str, *args):
         print(f"[Zyro] {self.address_string()} - {format % args}")
@@ -459,14 +461,20 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
             return True
         return self.headers.get("Authorization", "") == f"Bearer {self.api_key}"
 
-    def _upstream_ready(self) -> bool:
+    def _upstream_ready(self, allow_cache: bool = False) -> bool:
         if self.demo_mode or not self.upstream:
             return True
+        now = time.monotonic()
+        if allow_cache and (now - ZyroServerHandler._ready_cache_ts) < 5.0:
+            return ZyroServerHandler._ready_cache_val
         try:
-            with urllib.request.urlopen(f"{self.upstream.rstrip('/')}/health", timeout=2) as r:
-                return r.status == 200
+            with urllib.request.urlopen(f"{self.upstream.rstrip('/')}/health", timeout=1.5) as r:
+                ok = r.status == 200
         except Exception:
-            return False
+            ok = False
+        ZyroServerHandler._ready_cache_val = ok
+        ZyroServerHandler._ready_cache_ts = now
+        return ok
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -480,7 +488,7 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/health":
-            ready = self._upstream_ready()
+            ready = self._upstream_ready(allow_cache=True)
             boot_stage = "ready" if ready else "starting"
             try:
                 if not ready and Path("/tmp/zyro_status.txt").exists():
@@ -677,41 +685,47 @@ class ZyroServerHandler(BaseHTTPRequestHandler):
 
     def _proxy_chat_stream_with_keepalive(self, raw_body: bytes):
         """
-        Starts SSE response immediately and sends ': keepalive' heartbeats every 4s
-        while llama-server prefills large system prompts — prevents Cloudflare/Render 100s timeout!
+        Starts SSE response immediately, flushes token lines cleanly via readline(),
+        and emits ': keepalive' heartbeats during huge prompt prefills or pauses
+        so cloud edge proxies never drop long 1000+ word responses.
         """
         target = f"{self.upstream.rstrip('/')}/v1/chat/completions"
         self._start_sse()
 
         write_lock = threading.Lock()
         done_event = threading.Event()
-        first_byte_event = threading.Event()
+        last_activity = [time.monotonic()]
+        got_first_line = [False]
 
         def heartbeat_loop():
-            while not done_event.is_set() and not first_byte_event.is_set():
-                try:
-                    with write_lock:
-                        if not done_event.is_set() and not first_byte_event.is_set():
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
-                except Exception:
-                    return
-                done_event.wait(4.0)
+            while not done_event.is_set():
+                interval = 4.0 if not got_first_line[0] else 12.0
+                if (time.monotonic() - last_activity[0]) >= interval:
+                    try:
+                        with write_lock:
+                            if not done_event.is_set():
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_activity[0] = time.monotonic()
+                    except Exception:
+                        return
+                done_event.wait(2.0)
 
         hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
         hb_thread.start()
 
         r = urllib.request.Request(target, data=raw_body, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(r, timeout=360) as resp:
+            with urllib.request.urlopen(r, timeout=600) as resp:
                 while True:
-                    chunk = resp.read(256)
-                    if not chunk:
+                    line = resp.readline()
+                    if not line:
                         break
-                    first_byte_event.set()
+                    got_first_line[0] = True
                     with write_lock:
-                        self.wfile.write(chunk)
+                        self.wfile.write(line)
                         self.wfile.flush()
+                        last_activity[0] = time.monotonic()
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
