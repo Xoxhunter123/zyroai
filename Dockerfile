@@ -2,13 +2,14 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PORT=10000
-ENV MODEL_REPO="bartowski/mlabonne_Qwen3-4B-abliterated-GGUF"
-ENV MODEL_FILE="mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf"
-ENV FALLBACK_REPO="mradermacher/Qwen3-4B-abliterated-GGUF"
-ENV FALLBACK_FILE="Qwen3-4B-abliterated.Q4_K_M.gguf"
-ENV MODEL_ALIAS="Qwen3-4B-Abliterated"
+ENV MODEL_REPO="bartowski/mlabonne_Qwen3-8B-abliterated-GGUF"
+ENV MODEL_FILE="mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf"
+ENV FALLBACK_REPO="mradermacher/Qwen3-8B-abliterated-GGUF"
+ENV FALLBACK_FILE="Qwen3-8B-abliterated.Q4_K_M.gguf"
+ENV MODEL_ALIAS="Qwen3-8B-Abliterated"
 ENV CTX_SIZE=16384
 ENV THREADS=8
+ENV THREADS_BATCH=12
 ENV DATA_DIR="/data"
 ENV HF_HOME="/data/hf_cache"
 ENV PARADEE_VERSION="1.3"
